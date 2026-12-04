@@ -1,9 +1,9 @@
 name: Release
 
+# Publishing is manual until the npm trusted-publisher OIDC trust is configured
+# for this repository. Re-enable `push: branches: [main]` once that is set up.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch: {}
 
 # Prevent overlapping release runs on the same ref. A later push cancels/queues
 # behind the in-flight one so we never publish from a stale tree.
