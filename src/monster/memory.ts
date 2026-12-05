@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
 import {
   chmod,
   lstat,
   mkdir,
+  open,
   readFile,
   rename,
   rm,
@@ -98,9 +100,17 @@ export const readLessons = async (
   fileName = AI_LESSONS_FILE
 ): Promise<LessonEntry[]> => {
   try {
-    return parseLessons(await readFile(memoryFilePath(workspace, fileName), 'utf8'))
+    const path = memoryFilePath(workspace, fileName)
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      if (!(await handle.stat()).isFile()) return []
+      return parseLessons(await handle.readFile('utf8'))
+    } finally {
+      await handle.close()
+    }
   } catch (error) {
-    if (isNotFoundError(error)) return []
+    if (isNotFoundError(error) || (error as NodeJS.ErrnoException).code === 'ELOOP')
+      return []
     throw error
   }
 }
@@ -175,7 +185,9 @@ const appendLessonNow = async (
   const normalized = normalizeLessonText(text)
   const existing = parseLessons(markdown)
   const duplicate = existing.find(
-    (entry) => normalizeLessonText(entry.text) === normalized
+    (entry) =>
+      normalizeLessonText(entry.text) === normalized &&
+      entry.tags.join('\0') === tags.join('\0')
   )
   const now = new Date()
   const appendedLesson: LessonEntry = {

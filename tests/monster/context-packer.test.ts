@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   buildContextDiffArgs,
+  captureReviewState,
   collectSchemaContext,
   extractCandidateIdentifiers,
   extractSignaturesFromSource,
@@ -18,8 +19,19 @@ import { appendLesson } from '../../src/monster/memory'
 
 const execFileAsync = promisify(execFile)
 
+const gitTestEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_INDEX_FILE: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_PREFIX: undefined,
+})
+
 const git = async (workspace: string, args: string[]): Promise<void> => {
-  await execFileAsync('git', ['-C', workspace, ...args])
+  await execFileAsync('git', ['-C', workspace, ...args], { env: gitTestEnv() })
 }
 
 describe('context diff arguments', () => {
@@ -30,7 +42,7 @@ describe('context diff arguments', () => {
       'diff',
       '--no-color',
       '--no-textconv',
-      '--diff-filter=AMRT',
+      '--diff-filter=AMDRT',
       '-U15',
       '--src-prefix=a/',
       '--dst-prefix=b/',
@@ -47,7 +59,7 @@ describe('context diff arguments', () => {
       'diff',
       '--no-color',
       '--no-textconv',
-      '--diff-filter=AMRT',
+      '--diff-filter=AMDRT',
       '-U15',
       '--src-prefix=a/',
       '--dst-prefix=b/',
@@ -351,5 +363,26 @@ describe('workspace scanning', () => {
     expect(packed.prompt).toContain('## Schema context')
     expect(packed.prompt).toContain('## Diff with 15 lines of context')
     expect(packed.prompt).not.toContain('return input')
+  })
+
+  it('captures the repository index instead of an inherited alternate index', async () => {
+    await write('src/consumer.ts', 'export const value = 1\n')
+    await git(workspace, ['init'])
+    await git(workspace, ['add', '.'])
+    const { stdout: expectedTree } = await execFileAsync(
+      'git',
+      ['-C', workspace, 'write-tree'],
+      { env: { ...process.env, GIT_INDEX_FILE: undefined } }
+    )
+
+    const previousIndex = process.env.GIT_INDEX_FILE
+    process.env.GIT_INDEX_FILE = join(workspace, 'alternate-index')
+    try {
+      const capture = await captureReviewState({ workspace })
+      expect(capture.scanTree).toBe(expectedTree.trim())
+    } finally {
+      if (previousIndex === undefined) delete process.env.GIT_INDEX_FILE
+      else process.env.GIT_INDEX_FILE = previousIndex
+    }
   })
 })

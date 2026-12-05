@@ -4,7 +4,7 @@ import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { Lang, parse } from '@ast-grep/napi'
-import { AI_LESSONS_FILE, readLessons, type LessonEntry } from './memory'
+import { AI_LESSONS_FILE, readLessons, type LessonEntry } from './memory.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -32,11 +32,14 @@ export interface ContextPackOptions {
   baseSha?: string
   headSha?: string
   memoryFile?: string
+  lessonWorkspace?: string
+  forceTwoDotDiff?: boolean
   maxDiffChars?: number
   maxFilesToScan?: number
   maxSignatures?: number
   maxSchemaBlocks?: number
   maxSchemaChars?: number
+  reviewCapture?: ReviewCapture
 }
 
 export interface DiffFileContext {
@@ -90,7 +93,10 @@ const assertSafeRef = (value: string, label: string): string => {
 
 /** Build the argv for the wide diff used as review context. */
 export const buildContextDiffArgs = (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): string[] => {
   const args = [
     '-C',
@@ -98,7 +104,7 @@ export const buildContextDiffArgs = (
     'diff',
     '--no-color',
     '--no-textconv',
-    '--diff-filter=AMRT',
+    '--diff-filter=AMDRT',
     `-U${CONTEXT_DIFF_LINES}`,
     '--src-prefix=a/',
     '--dst-prefix=b/',
@@ -106,7 +112,11 @@ export const buildContextDiffArgs = (
   if (options.baseSha && options.headSha) {
     const base = assertSafeRef(options.baseSha, 'baseSha')
     const head = assertSafeRef(options.headSha, 'headSha')
-    args.push(`${base}...${head}`)
+    if (options.forceTwoDotDiff === true) {
+      args.push(base, head)
+    } else {
+      args.push(`${base}...${head}`)
+    }
   } else if (options.baseSha || options.headSha) {
     throw new Error('baseSha and headSha must be provided together')
   } else {
@@ -125,27 +135,66 @@ export interface ReviewCapture {
   diffHead: string
   scanTree: string
   useThreeDotDiff: boolean
+  headCommit?: string
 }
 
+const gitChildEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_INDEX_FILE: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_PREFIX: undefined,
+})
+
 const gitStdout = async (workspace: string, args: string[]): Promise<string> => {
-  const { stdout } = await execFileAsync('git', ['-C', workspace, ...args])
+  const { stdout } = await execFileAsync('git', ['-C', workspace, ...args], {
+    env: gitChildEnv(),
+  })
   return stdout.trim()
 }
 
 const resolveCommit = async (workspace: string, ref: string): Promise<string> =>
   gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{commit}`])
 
+const resolveBaseObject = async (
+  workspace: string,
+  ref: string
+): Promise<{ object: string; isCommit: boolean }> => {
+  try {
+    return {
+      object: await gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{commit}`]),
+      isCommit: true,
+    }
+  } catch (commitError) {
+    try {
+      return {
+        object: await gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{tree}`]),
+        isCommit: false,
+      }
+    } catch {
+      throw commitError
+    }
+  }
+}
+
 /** Capture immutable tree/commit IDs once so the diff and scans describe the same review. */
 export const captureReviewState = async (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): Promise<ReviewCapture> => {
   if (options.baseSha && options.headSha) {
     const baseInput = assertSafeRef(options.baseSha, 'baseSha')
     const headInput = assertSafeRef(options.headSha, 'headSha')
-    const [base, head] = await Promise.all([
-      resolveCommit(options.workspace, baseInput),
+    const [baseResolution, head] = await Promise.all([
+      resolveBaseObject(options.workspace, baseInput),
       resolveCommit(options.workspace, headInput),
     ])
+    const base = baseResolution.object
     return {
       diffBase: base,
       diffHead: head,
@@ -154,7 +203,8 @@ export const captureReviewState = async (
         '--verify',
         `${head}^{tree}`,
       ]),
-      useThreeDotDiff: true,
+      useThreeDotDiff: baseResolution.isCommit && options.forceTwoDotDiff !== true,
+      headCommit: head,
     }
   }
   if (options.baseSha || options.headSha) {
@@ -166,13 +216,12 @@ export const captureReviewState = async (
     '--show-object-format',
   ])
   const emptyTree = EMPTY_TREES[objectFormat] ?? EMPTY_TREES.sha1
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let before = emptyTree
+  const resolveOptionalHeadCommit = async (): Promise<string | undefined> => {
     try {
-      before = await gitStdout(options.workspace, [
+      return await gitStdout(options.workspace, [
         'rev-parse',
         '--verify',
-        'HEAD^{tree}',
+        'HEAD^{commit}',
       ])
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -181,25 +230,28 @@ export const captureReviewState = async (
       ) {
         throw error
       }
+      return undefined
     }
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const beforeCommit = await resolveOptionalHeadCommit()
+    const before = beforeCommit
+      ? await gitStdout(options.workspace, [
+          'rev-parse',
+          '--verify',
+          `${beforeCommit}^{tree}`,
+        ])
+      : emptyTree
     const indexTree = await gitStdout(options.workspace, ['write-tree'])
-    let after = emptyTree
-    try {
-      after = await gitStdout(options.workspace, ['rev-parse', '--verify', 'HEAD^{tree}'])
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (
-        !/ambiguous argument|Needed a single revision|unknown revision/i.test(message)
-      ) {
-        throw error
-      }
-    }
-    if (before === after) {
+    const afterCommit = await resolveOptionalHeadCommit()
+    if (beforeCommit === afterCommit) {
       return {
         diffBase: before,
         diffHead: indexTree,
         scanTree: indexTree,
         useThreeDotDiff: false,
+        headCommit: beforeCommit,
       }
     }
   }
@@ -216,7 +268,7 @@ const diffFromCapture = async (
     'diff',
     '--no-color',
     '--no-textconv',
-    '--diff-filter=AMRT',
+    '--diff-filter=AMDRT',
     `-U${CONTEXT_DIFF_LINES}`,
     '--src-prefix=a/',
     '--dst-prefix=b/',
@@ -227,15 +279,20 @@ const diffFromCapture = async (
   if (!capture.useThreeDotDiff) args.push(capture.diffHead)
   const { stdout } = await execFileAsync('git', args, {
     maxBuffer: 1024 * 1024 * 30,
+    env: gitChildEnv(),
   })
   return stdout
 }
 
 export const getWideDiff = async (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): Promise<string> => {
   const { stdout } = await execFileAsync('git', buildContextDiffArgs(options), {
     maxBuffer: 1024 * 1024 * 30,
+    env: gitChildEnv(),
   })
   return stdout
 }
@@ -426,6 +483,10 @@ const stripGitPrefix = (path: string): string =>
   unquoteGitPath(path).replace(/^[ab]\//, '')
 
 const splitGitHeaderPaths = (text: string): string[] => {
+  if (!text.startsWith('"')) {
+    const boundary = text.indexOf(' b/')
+    if (boundary > 0) return [text.slice(0, boundary), text.slice(boundary + 1)]
+  }
   const tokens: string[] = []
   let token = ''
   let quote: string | null = null
@@ -1500,6 +1561,132 @@ export const buildContextPrompt = (context: Omit<PackedContext, 'prompt'>): stri
   return sections.join('\n\n')
 }
 
+const compactHunk = (lines: string[]): string[] => {
+  const header = lines[0]
+  const match = header.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/)
+  if (!match) return lines
+  let oldLine = Number(match[1])
+  let newLine = Number(match[3])
+  const suffix = match[5]
+  const groups: Array<{ oldStart: number; newStart: number; lines: string[] }> = []
+  let current: { oldStart: number; newStart: number; lines: string[] } | undefined
+
+  const flush = (): void => {
+    if (current && current.lines.length > 0) groups.push(current)
+    current = undefined
+  }
+
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('\\')) {
+      current?.lines.push(line)
+      continue
+    }
+    if (line.startsWith('-')) {
+      if (!current) current = { oldStart: oldLine, newStart: newLine, lines: [] }
+      current.lines.push(line)
+      oldLine++
+      continue
+    }
+    if (line.startsWith('+')) {
+      if (!current) current = { oldStart: oldLine, newStart: newLine, lines: [] }
+      current.lines.push(line)
+      newLine++
+      continue
+    }
+    flush()
+    if (line.startsWith(' ')) {
+      oldLine++
+      newLine++
+    } else if (line === '') {
+      oldLine++
+      newLine++
+    }
+  }
+  flush()
+
+  return groups.map((group, groupIndex) => {
+    const oldCount = group.lines.filter((line) => line.startsWith('-')).length
+    const newCount = group.lines.filter((line) => line.startsWith('+')).length
+    const oldStart = oldCount === 0 ? Math.max(0, group.oldStart - 1) : group.oldStart
+    const newStart = newCount === 0 ? Math.max(0, group.newStart - 1) : group.newStart
+    return [
+      `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${groupIndex === 0 ? suffix : ''}`,
+      ...group.lines,
+    ].join('\n')
+  })
+}
+
+const truncateFileDiff = (diff: string, maxChars: number): string => {
+  if (diff.length <= maxChars) return diff
+  const lines = diff.split('\n')
+  const firstHunk = lines.findIndex((line) => line.startsWith('@@'))
+  if (firstHunk < 0) return truncateText(diff, maxChars)
+
+  const metadata = lines
+    .slice(0, firstHunk)
+    .filter(
+      (line) =>
+        line.startsWith('diff --git ') ||
+        line.startsWith('index ') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ') ||
+        line.startsWith('old mode') ||
+        line.startsWith('new mode') ||
+        line.startsWith('new file mode') ||
+        line.startsWith('deleted file mode') ||
+        line.startsWith('similarity index') ||
+        line.startsWith('dissimilarity index') ||
+        line.startsWith('rename from') ||
+        line.startsWith('rename to') ||
+        line.startsWith('copy from') ||
+        line.startsWith('copy to') ||
+        line.startsWith('Binary files') ||
+        line.startsWith('GIT binary patch')
+    )
+  const hunks: string[] = []
+  let current: string[] = []
+  for (const line of lines.slice(firstHunk)) {
+    if (line.startsWith('@@')) {
+      if (current.length > 0) {
+        for (const compacted of compactHunk(current)) hunks.push(compacted)
+      }
+      current = [line]
+    } else {
+      current.push(line)
+    }
+  }
+  if (current.length > 0) {
+    for (const compacted of compactHunk(current)) hunks.push(compacted)
+  }
+  return truncateText([...metadata, ...hunks].join('\n'), maxChars)
+}
+
+const truncateDiffByFile = (
+  rawDiff: string,
+  changedFiles: readonly DiffFileContext[],
+  maxDiffChars: number
+): string => {
+  if (maxDiffChars <= 0 || rawDiff.length <= maxDiffChars) return rawDiff
+  if (changedFiles.length === 0) return truncateText(rawDiff, maxDiffChars)
+
+  const orderedFiles = [...changedFiles].sort((left, right) => {
+    const leftDeleted = left.diff.includes('\n+++ /dev/null') ? 1 : 0
+    const rightDeleted = right.diff.includes('\n+++ /dev/null') ? 1 : 0
+    return leftDeleted - rightDeleted
+  })
+  const parts: string[] = []
+  let remaining = maxDiffChars
+  for (const [index, file] of orderedFiles.entries()) {
+    const slots = orderedFiles.length - index
+    const allocation = Math.max(1, Math.floor(remaining / slots))
+    const part = truncateFileDiff(file.diff, allocation)
+    parts.push(part)
+    remaining -= part.length
+    if (remaining <= 0) break
+  }
+  return `${parts.join('\n')}\n[truncated]`
+}
+
 /**
  * Build the Lane 2 context pack: wide diff, cross-file signatures, schema excerpts,
  * and `.ai-lessons.md` memory in one deterministic object.
@@ -1508,11 +1695,12 @@ export const packContext = async (
   options: ContextPackOptions
 ): Promise<PackedContext> => {
   const workspace = resolve(options.workspace)
-  const capture = await captureReviewState({ ...options, workspace })
+  const capture =
+    options.reviewCapture ?? (await captureReviewState({ ...options, workspace }))
   const rawDiff = await diffFromCapture(workspace, capture)
   const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS
-  const diff = truncateText(rawDiff, maxDiffChars)
   const changedFiles = parseDiffFileContexts(rawDiff)
+  const diff = truncateDiffByFile(rawDiff, changedFiles, maxDiffChars)
 
   const snapshotDirectory = await materializeReviewSnapshot(
     workspace,
@@ -1529,7 +1717,10 @@ export const packContext = async (
   } finally {
     await rm(snapshotDirectory, { recursive: true, force: true }).catch(() => {})
   }
-  const lessons = await readLessons(workspace, options.memoryFile ?? AI_LESSONS_FILE)
+  const lessons = await readLessons(
+    options.lessonWorkspace ?? workspace,
+    options.memoryFile ?? AI_LESSONS_FILE
+  )
 
   const packed = {
     diff,

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import net from 'node:net'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -6,7 +7,12 @@ import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
-import { MONSTER_CONFIG } from './config'
+import { MONSTER_CONFIG } from './config.js'
+import {
+  safeChildEnvironment,
+  sandboxSupported,
+  spawnSandboxedProcess,
+} from './sandbox.js'
 
 export interface UIAuditViewport {
   name: 'desktop' | 'mobile'
@@ -208,7 +214,10 @@ export const waitForServer = async (
   while (Date.now() < deadline) {
     if (shouldAbort?.()) return false
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(1_000) })
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(1_000),
+        redirect: 'manual',
+      })
       await response.body?.cancel()
       return true
     } catch {
@@ -247,7 +256,7 @@ export const resolveDevServerPlan = async (
       command: executableName('yarn'),
       args: ['dev', '--port', String(port)],
       port,
-      url: `http://localhost:${port}`,
+      url: `http://127.0.0.1:${port}`,
     }
   }
   if (packageManager === 'pnpm') {
@@ -255,7 +264,7 @@ export const resolveDevServerPlan = async (
       command: executableName('pnpm'),
       args: ['run', 'dev', '--port', String(port)],
       port,
-      url: `http://localhost:${port}`,
+      url: `http://127.0.0.1:${port}`,
     }
   }
   if (packageManager === 'bun') {
@@ -263,14 +272,14 @@ export const resolveDevServerPlan = async (
       command: executableName('bun'),
       args: ['run', 'dev', '--port', String(port)],
       port,
-      url: `http://localhost:${port}`,
+      url: `http://127.0.0.1:${port}`,
     }
   }
   return {
     command: executableName('npm'),
     args: ['run', 'dev', '--', '--port', String(port)],
     port,
-    url: `http://localhost:${port}`,
+    url: `http://127.0.0.1:${port}`,
   }
 }
 
@@ -339,6 +348,26 @@ const terminateProcessTree = async (child: ResultPromise): Promise<void> => {
   await waitForSettlement(child, 500)
 }
 
+const createLoopbackTcpProxy = async (
+  port: number,
+  socketPath: string
+): Promise<() => Promise<void>> => {
+  const proxy = net.createServer((client) => {
+    const upstream = net.createConnection(socketPath)
+    client.on('error', () => upstream.destroy())
+    upstream.on('error', () => client.destroy())
+    client.pipe(upstream)
+    upstream.pipe(client)
+  })
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    proxy.once('error', rejectPromise)
+    proxy.listen(port, '127.0.0.1', () => resolvePromise())
+  })
+  return async () => {
+    await new Promise<void>((resolvePromise) => proxy.close(() => resolvePromise()))
+  }
+}
+
 /** Start the target app's dev server and wait until it answers HTTP requests. */
 export const startDevServer = async (
   options: StartDevServerOptions
@@ -350,7 +379,7 @@ export const startDevServer = async (
         command: options.command,
         args: options.args ?? [],
         port,
-        url: `http://localhost:${port}`,
+        url: `http://127.0.0.1:${port}`,
       }
     : await resolveDevServerPlan(cwd, port)
 
@@ -359,21 +388,57 @@ export const startDevServer = async (
   }
 
   const logs = { stdout: '', stderr: '' }
-  const child = execa(plan.command, plan.args, {
-    cwd,
-    env: {
-      ...options.env,
-      HOST: 'localhost',
-      PORT: String(port),
-    },
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    buffer: false,
-    preferLocal: true,
-    killDescendants: true,
-    reject: false,
-  })
+  if (!sandboxSupported()) {
+    throw new Error('Sandboxed UI audit requires Linux user namespaces')
+  }
+  const serverEnv = {
+    ...safeChildEnvironment(options.env),
+    HOST: 'localhost',
+    PORT: String(port),
+  }
+  const child = sandboxSupported()
+    ? spawnSandboxedProcess(
+        {
+          workspace: cwd,
+          dependencyWorkspace: cwd,
+          command: plan.command,
+          args: plan.args,
+          env: serverEnv,
+          networkProxy: { targetPort: port },
+        },
+        {
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          buffer: false,
+          killDescendants: true,
+          reject: false,
+        }
+      )
+    : execa(plan.command, plan.args, {
+        cwd,
+        env: serverEnv,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        buffer: false,
+        preferLocal: true,
+        extendEnv: false,
+        killDescendants: true,
+        reject: false,
+      })
+
+  const proxySocket = (child as unknown as { sandboxNetworkProxySocket?: string })
+    .sandboxNetworkProxySocket
+  let closeLoopbackProxy: (() => Promise<void>) | undefined
+  if (proxySocket) {
+    try {
+      closeLoopbackProxy = await createLoopbackTcpProxy(port, proxySocket)
+    } catch (error) {
+      await terminateProcessTree(child)
+      throw error
+    }
+  }
 
   child.stdout?.on('data', (chunk: Buffer) => {
     logs.stdout = appendTail(logs.stdout, chunk.toString('utf8'))
@@ -399,7 +464,10 @@ export const startDevServer = async (
     }
   )
 
-  const stop = async () => terminateProcessTree(child)
+  const stop = async () => {
+    await terminateProcessTree(child)
+    if (closeLoopbackProxy) await closeLoopbackProxy()
+  }
   const ready = await waitForServer(
     plan.url,
     options.startupTimeoutMs ?? 30_000,

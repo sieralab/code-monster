@@ -1,9 +1,26 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { judgeFindings, readLessonsFile } from '../../../src/monster/agents/judge'
 import type { Finding } from '../../../src/monster/agents/schema'
+
+const createFindingFingerprintForTest = (input: Finding): string =>
+  createHash('sha256')
+    .update(
+      `${input.file.replaceAll('\\', '/')}\0${input.line}\0${input.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+    )
+    .digest('hex')
+    .slice(0, 16)
+
+const createFindingMessageFingerprintForTest = (input: Finding): string =>
+  createHash('sha256')
+    .update(
+      `${input.file.replaceAll('\\', '/')}\0${input.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+    )
+    .digest('hex')
+    .slice(0, 16)
 
 const finding = (overrides: Partial<Finding> = {}): Finding => ({
   severity: 8,
@@ -111,6 +128,61 @@ describe('judgeFindings', () => {
     expect(result.reportable).toEqual([])
     expect(result.suppressed[0].reason).toBe('lesson-memory')
     expect(readLessonsFile(workspace)).toHaveLength(1)
+  })
+
+  it('uses explicit trusted lessons even when repository lessons are disabled', () => {
+    const result = judgeFindings(
+      [
+        finding({
+          message: 'Unhandled promise rejection in generated client code',
+        }),
+      ],
+      {
+        lessons:
+          '- 2026-12-05: [false-positive] Unhandled promise rejection in generated client code; do not report it.',
+        useLessons: false,
+      }
+    )
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+  })
+
+  it('does not hide a separate same-message finding at a different line', () => {
+    const ignored = finding({ line: 12 })
+    const separate = finding({ line: 80 })
+    const lessons = `- 2026-12-05: [ignored-finding, file:src%2Findex.ts, fingerprint:${createFindingFingerprintForTest(ignored)}, message-fingerprint:${createFindingMessageFingerprintForTest(ignored)}, reason:safe] In src/index.ts, ${ignored.message} is a false positive; do not report it.`
+
+    const result = judgeFindings([ignored, separate], { lessons, useLessons: false })
+
+    expect(result.reportable).toHaveLength(1)
+    expect(result.reportable[0].line).toBe(80)
+    expect(result.suppressed[0].finding.line).toBe(12)
+  })
+
+  it('keeps a saved ignore when the only matching finding shifts lines', () => {
+    const ignored = finding({ line: 12 })
+    const shifted = finding({ line: 80 })
+    const lessons = `- 2026-12-05: [ignored-finding, file:src%2Findex.ts, fingerprint:${createFindingFingerprintForTest(ignored)}, message-fingerprint:${createFindingMessageFingerprintForTest(ignored)}, reason:safe] In src/index.ts, ${ignored.message} is a false positive; do not report it.`
+
+    const result = judgeFindings([shifted], { lessons, useLessons: false })
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+  })
+
+  it('keeps shifted ignores when duplicate specialist reports share one line', () => {
+    const ignored = finding({ line: 12 })
+    const shifted = finding({ line: 80 })
+    const lessons = `- 2026-12-05: [ignored-finding, file:src%2Findex.ts, fingerprint:${createFindingFingerprintForTest(ignored)}, message-fingerprint:${createFindingMessageFingerprintForTest(ignored)}, reason:safe] In src/index.ts, ${ignored.message} is a false positive; do not report it.`
+
+    const result = judgeFindings([shifted, { ...shifted }], {
+      lessons,
+      useLessons: false,
+    })
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
   })
 
   it('does not suppress ordinary lessons that are not explicit false-positive guidance', () => {

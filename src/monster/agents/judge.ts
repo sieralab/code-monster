@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { MONSTER_CONFIG } from '../config'
-import { FindingSchema, type Finding } from './schema'
-import type { LessonEntry, PackedContextInput } from './specialists'
+import { MONSTER_CONFIG } from '../config.js'
+import { findingFingerprint, findingMessageFingerprint } from './finding-identity.js'
+import { FindingSchema, type Finding } from './schema.js'
+import type { LessonEntry, PackedContextInput } from './specialists.js'
 
 export type GatekeeperLanguage = 'typescript' | 'rust'
 export type GatekeeperTool = 'tsc' | 'biome' | 'cargo-clippy'
@@ -50,6 +51,7 @@ export interface JudgeOptions {
   validFiles?: readonly string[]
   gatekeeper?: GatekeeperResult
   thresholds?: Partial<JudgeThresholds>
+  useLessons?: boolean
 }
 
 export type SuppressionReason =
@@ -197,13 +199,51 @@ const isSuppressionLesson = (lesson: string): boolean => {
   return /\bignore\b/i.test(lesson)
 }
 
-const matchesLesson = (finding: Finding, lesson: string): boolean => {
+const lessonTagValues = (lesson: string): string[] => {
+  const prefix = lesson.match(/^((?:\[[^\]]+\]\s*)+)/)?.[1]
+  if (!prefix) return []
+  return [...prefix.matchAll(/\[([^\]]+)\]/g)].flatMap((match) =>
+    match[1].split(',').map((tag) => tag.trim())
+  )
+}
+
+const matchesLesson = (
+  finding: Finding,
+  lesson: string,
+  allowLineShift: boolean
+): boolean => {
   const normalizedFinding = normalizeText(finding.message)
   const normalizedLesson = normalizeText(
     lesson.replace(/^(?:\[[^\]]+\]\s*)+/, '').replace(SUPPRESSION_INSTRUCTION_PATTERN, '')
   )
 
   if (!normalizedFinding || !normalizedLesson) return false
+
+  const tags = lessonTagValues(lesson)
+  if (tags.includes('ignored-finding')) {
+    const fileTag = tags.find((tag) => tag.startsWith('file:'))?.slice(5)
+    const fingerprintTag = tags.find((tag) => tag.startsWith('fingerprint:'))?.slice(12)
+    try {
+      if (
+        fileTag === undefined ||
+        decodeURIComponent(fileTag) !== normalizePath(finding.file)
+      ) {
+        return false
+      }
+
+      const messageFingerprintTag = tags
+        .find((tag) => tag.startsWith('message-fingerprint:'))
+        ?.slice(20)
+      const looseMatch =
+        allowLineShift &&
+        (fingerprintTag === findingMessageFingerprint(finding) ||
+          messageFingerprintTag === findingMessageFingerprint(finding))
+      return fingerprintTag === findingFingerprint(finding) || looseMatch
+    } catch {
+      return false
+    }
+  }
+
   return (
     normalizedFinding === normalizedLesson ||
     normalizedFinding.includes(normalizedLesson) ||
@@ -350,10 +390,24 @@ export const judgeFindings = (
   const contextLessons = packedContext?.lessons ?? []
   const validFiles = (options.validFiles ?? contextFiles)?.map(normalizePath)
   const memoryLessons = [
-    ...lessonLines(contextLessons),
     ...lessonLines(options.lessons),
-    ...readLessonsFile(options.workspace ?? process.cwd()),
+    ...(options.useLessons === false
+      ? []
+      : [
+          ...lessonLines(contextLessons),
+          ...readLessonsFile(options.workspace ?? process.cwd()),
+        ]),
   ].filter(isSuppressionLesson)
+  const occurrenceLines = new Map<string, Set<number>>()
+  for (const rawFinding of input) {
+    const parsed = FindingSchema.safeParse(rawFinding)
+    if (!parsed.success) continue
+    const key = `${normalizePath(parsed.data.file)}\0${normalizeText(parsed.data.message)}`
+    const lines = occurrenceLines.get(key) ?? new Set<number>()
+    lines.add(parsed.data.line)
+    occurrenceLines.set(key, lines)
+  }
+
   const candidates: Finding[] = []
 
   for (const rawFinding of input) {
@@ -380,7 +434,9 @@ export const judgeFindings = (
       continue
     }
 
-    if (memoryLessons.some((lesson) => matchesLesson(finding, lesson))) {
+    const occurrenceKey = `${finding.file}\0${normalizeText(finding.message)}`
+    const allowLineShift = occurrenceLines.get(occurrenceKey)?.size === 1
+    if (memoryLessons.some((lesson) => matchesLesson(finding, lesson, allowLineShift))) {
       suppressed.push({ finding, reason: 'lesson-memory' })
       continue
     }
