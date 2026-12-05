@@ -38,3 +38,6 @@ cdk.context.json
 
 # TypeScript build cache
 *.tsbuildinfo
+
+# Monster provider credentials (secret, never commit)
+.env.monster
